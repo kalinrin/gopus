@@ -2,43 +2,65 @@
 
 Go bindings for the [Opus](https://opus-codec.org/) audio codec.
 
-This module links against a prebuilt static Opus library (**Opus 1.6.1**) via
+This module links against prebuilt static Opus libraries (**Opus 1.6.1**) via
 cgo, so you can encode and decode Opus audio directly from Go without shipping
-any extra DLLs.
+any extra DLLs or shared libraries.
+
+## Supported platforms
+
+| OS      | Arch  | Library                              | Toolchain for cgo            |
+|---------|-------|--------------------------------------|------------------------------|
+| Windows | amd64 | `opus/lib/windows_amd64/libopus.a`   | llvm-mingw (`clang`/`gcc`)   |
+| Linux   | amd64 | `opus/lib/linux_amd64/libopus.a`     | any gcc or clang             |
+
+Other platforms (macOS, 32-bit, arm, ...) are **not supported**.
 
 ## Project layout
 
 ```
 gopus/
 ├── go.mod
-├── opus_nonshared.go     # bindings for windows/linux/etc. (amd64 & 386, static link)
-├── opus_shared.go        # bindings using system Opus via pkg-config (other platforms)
+├── opus_nonshared.go         # bindings, static link (windows/amd64, linux/amd64)
+├── gopus_test.go             # encode/decode round-trip tests
+├── scripts/                  # build scripts for the static libraries
 └── opus/
-    ├── include/          # Opus public headers (opus.h, opus_defines.h, ...)
-    └── lib/libopus.a     # prebuilt static Opus library
+    ├── include/              # Opus public headers (opus.h, opus_defines.h, ...)
+    └── lib/
+        ├── windows_amd64/libopus.a   # COFF, built with llvm-mingw clang
+        └── linux_amd64/libopus.a     # ELF, built with gcc/clang (-fPIC)
 ```
 
-The static library and headers under `opus/` are bundled with the module, so
-`go build` works out of the box as long as you have a working C toolchain.
+The `#cgo` directives in `opus_nonshared.go` are filtered by GOOS, so each
+platform automatically links its own archive. The static libraries and headers
+under `opus/` are bundled with the module, so `go build` works out of the box
+as long as you have a working C toolchain.
 
 ## Requirements
 
 - Go with cgo enabled (`CGO_ENABLED=1`).
-- A C compiler. On Windows use an mingw-based toolchain (e.g. `clang` /
-  `gcc` from **llvm-mingw**).
-
-> **Toolchain note:** on Windows, the C compiler used by cgo must belong to the
-> same toolchain family that produced `opus/lib/libopus.a` (llvm-mingw).
-> Mixing MSVC with a mingw `.a` will fail to link.
+- A C compiler:
+  - **Windows**: an mingw-based toolchain (e.g. `clang` / `gcc` from
+    **llvm-mingw**). The C compiler used by cgo must belong to the same
+    toolchain family that produced the `.a` (llvm-mingw). Mixing MSVC with a
+    mingw `.a` will fail to link.
+  - **Linux**: any gcc or clang. Unlike Windows, there is no toolchain-family
+    split on Linux — a clang-built `.a` links fine with gcc and vice versa.
+    No `libopus-dev` / pkg-config installation is needed.
 
 ## Usage
 
-Build/run with cgo enabled and the matching compiler selected:
+Windows (cmd):
 
 ```cmd
 set CGO_ENABLED=1
 set CC=clang
 go run .
+```
+
+Linux:
+
+```sh
+CGO_ENABLED=1 go run .
 ```
 
 Minimal encode → decode example:
@@ -86,6 +108,58 @@ func main() {
 	fmt.Printf("encoded %d bytes, decoded %d samples\n", len(packet), len(out))
 }
 ```
+
+## Rebuilding the static libraries
+
+Both libraries are built from the [xiph/opus](https://github.com/xiph/opus)
+source tree at tag **v1.6.1** (float, x86 SSE/SSE2/SSE4.1/AVX2 with run-time
+CPU dispatch, no DNN/DRED), using the scripts bundled in `scripts/` — copy
+them into the root of your opus checkout before running. Always build both
+platforms from the same tag. The SIMD variants are dispatched at run time
+(RTCD), so the same `.a` works on old and new CPUs alike; on Linux
+`SIMD=0 sh build_static_opus_linux.sh` builds a generic-C-only baseline.
+
+### Windows (llvm-mingw)
+
+```cmd
+git checkout v1.6.1
+build_static_opus.bat
+copy build\lib\libopus.a <gopus>\opus\lib\windows_amd64\libopus.a
+```
+
+### Linux (WSL2 recommended)
+
+WSL2 is a lightweight Linux environment built into Windows — no full VM
+needed, and you can also run the tests there:
+
+```sh
+# one-time setup in an admin PowerShell:  wsl --install -d Ubuntu
+# inside WSL (replace /path/to with your checkout locations):
+sudo apt install build-essential
+cd /path/to/opus
+git checkout v1.6.1
+sh build_static_opus_linux.sh
+cp build/lib/libopus.a /path/to/gopus/opus/lib/linux_amd64/libopus.a
+
+# verify on real Linux:
+cd /path/to/gopus
+CGO_ENABLED=1 go test ./...
+```
+
+### Linux, cross-compiled on Windows (no WSL)
+
+With [zig](https://ziglang.org/download/) on PATH (`zig cc` bundles clang and
+the Linux/glibc headers, so it cross-compiles out of the box):
+
+```cmd
+git checkout v1.6.1
+build_static_opus_linux_zig.bat
+copy build\lib-linux\libopus.a <gopus>\opus\lib\linux_amd64\libopus.a
+```
+
+Note that this produces the library but cannot run the Linux tests; use WSL2
+or a Linux machine for that. This zig variant builds a generic-C-only
+library (no SIMD); use the WSL2 route above for the RTCD build.
 
 ## API overview
 

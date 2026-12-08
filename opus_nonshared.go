@@ -1,5 +1,4 @@
-//go:build (amd64 && cgo) || (386 && cgo)
-// +build amd64,cgo 386,cgo
+//go:build cgo && (windows || linux) && amd64
 
 package gopus
 
@@ -7,14 +6,17 @@ package gopus
 //
 // Layout expected inside this module:
 //   gopus/opus/include/opus.h , opus_defines.h , opus_types.h , ...
-//   gopus/opus/lib/libopus.a
+//   gopus/opus/lib/windows_amd64/libopus.a   (llvm-mingw clang, COFF)
+//   gopus/opus/lib/linux_amd64/libopus.a     (gcc/clang, ELF)
 //
 // ${SRCDIR} expands to the directory of this source file, so the paths
-// stay valid no matter where the module is checked out.
+// stay valid no matter where the module is checked out. The #cgo lines
+// below are filtered by GOOS, so each platform links its own archive.
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/opus/include
-#cgo LDFLAGS: -L${SRCDIR}/opus/lib -lopus -lm
+#cgo windows LDFLAGS: -L${SRCDIR}/opus/lib/windows_amd64 -lopus -lm
+#cgo linux LDFLAGS: -L${SRCDIR}/opus/lib/linux_amd64 -lopus -lm
 
 #include <opus.h>
 
@@ -93,8 +95,14 @@ type Encoder struct {
 }
 
 func NewEncoder(sampleRate, channels int, application Application) (*Encoder, error) {
+	// opus_encoder_get_size returns 0 for invalid channel counts;
+	// bail out before allocating, or &data[0] below would panic.
+	size := int(C.opus_encoder_get_size(C.int(channels)))
+	if size <= 0 {
+		return nil, ErrBadArgument
+	}
 	encoder := &Encoder{}
-	encoder.data = make([]byte, int(C.opus_encoder_get_size(C.int(channels))))
+	encoder.data = make([]byte, size)
 	encoder.cEncoder = (*C.struct_OpusEncoder)(unsafe.Pointer(&encoder.data[0]))
 
 	ret := C.opus_encoder_init(encoder.cEncoder, C.opus_int32(sampleRate), C.int(channels), C.int(application))
@@ -105,6 +113,9 @@ func NewEncoder(sampleRate, channels int, application Application) (*Encoder, er
 }
 
 func (e *Encoder) Encode(pcm []int16, frameSize, maxDataBytes int) ([]byte, error) {
+	if len(pcm) == 0 || maxDataBytes <= 0 {
+		return nil, ErrBadArgument
+	}
 	pcmPtr := (*C.opus_int16)(unsafe.Pointer(&pcm[0]))
 
 	data := make([]byte, maxDataBytes)
@@ -156,8 +167,14 @@ type Decoder struct {
 }
 
 func NewDecoder(sampleRate, channels int) (*Decoder, error) {
+	// opus_decoder_get_size returns 0 for invalid channel counts;
+	// bail out before allocating, or &data[0] below would panic.
+	size := int(C.opus_decoder_get_size(C.int(channels)))
+	if size <= 0 {
+		return nil, ErrBadArgument
+	}
 	decoder := &Decoder{}
-	decoder.data = make([]byte, int(C.opus_decoder_get_size(C.int(channels))))
+	decoder.data = make([]byte, size)
 	decoder.cDecoder = (*C.struct_OpusDecoder)(unsafe.Pointer(&decoder.data[0]))
 
 	ret := C.opus_decoder_init(decoder.cDecoder, C.opus_int32(sampleRate), C.int(channels))
@@ -170,6 +187,9 @@ func NewDecoder(sampleRate, channels int) (*Decoder, error) {
 }
 
 func (d *Decoder) Decode(data []byte, frameSize int, fec bool) ([]int16, error) {
+	if frameSize <= 0 {
+		return nil, ErrBadArgument
+	}
 	var dataPtr *C.uchar
 	if len(data) > 0 {
 		dataPtr = (*C.uchar)(unsafe.Pointer(&data[0]))
@@ -200,12 +220,17 @@ func (d *Decoder) ResetState() {
 }
 
 func CountFrames(data []byte) (int, error) {
-	dataPtr := (*C.uchar)(unsafe.Pointer(&data[0]))
+	var dataPtr *C.uchar
+	if len(data) > 0 {
+		dataPtr = (*C.uchar)(unsafe.Pointer(&data[0]))
+	}
 	cLen := C.opus_int32(len(data))
 
+	// On success opus_packet_get_nb_frames returns a positive frame
+	// count, not OPUS_OK; only negative values are error codes.
 	cRet := C.opus_packet_get_nb_frames(dataPtr, cLen)
-	if err := getErr(cRet); err != nil {
-		return 0, err
+	if cRet < 0 {
+		return 0, getErr(cRet)
 	}
 	return int(cRet), nil
 }
